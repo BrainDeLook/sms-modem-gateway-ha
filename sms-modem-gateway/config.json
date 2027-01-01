@@ -1,6 +1,6 @@
 {
   "name": "SMS Modem Gateway",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "slug": "sms_modem_gateway_lean",
   "description": "Reliable REST SMS gateway with durable multipart assembly",
   "startup": "services",
@@ -27,6 +27,7 @@
     "poll_interval": "int(5,300)",
     "message_retention_days": "int(1,365)"
   },
+  "discovery": ["sms_gammu_viewer"],
   "ingress": true,
   "ingress_port": 5000,
   "devices": [

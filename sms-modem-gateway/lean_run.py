@@ -2,6 +2,13 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
+import os
+import re
+import socket
+import threading
+import time
+from urllib.request import Request, urlopen
 import json
 import logging
 from pathlib import Path
@@ -17,7 +24,7 @@ from lean_store import MessageStore
 from support import init_state_machine
 
 
-VERSION = "0.1.2"
+VERSION = "0.2.0"
 OPTIONS_PATH = Path("/data/options.json")
 DATABASE_PATH = Path("/data/messages.db")
 
@@ -75,7 +82,7 @@ def index():
         name="SMS Modem Gateway",
         version=VERSION,
         api="/v1",
-        durable_queue=True,
+        durable_queue=True, incoming_calls=True, ussd=True, outbound_ids=True,
     )
 
 
@@ -104,10 +111,22 @@ def acknowledge(message_id: str):
 @auth.login_required
 def send_sms():
     payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        return jsonify(error="invalid_payload"), 400
+    operation = payload.get("operation")
+    if operation is not None and (not isinstance(operation, str) or not re.fullmatch("[a-f0-9]{32}", operation)):
+        return jsonify(error="invalid_operation"), 400
     number = str(payload.get("number") or payload.get("target") or "").strip()
     text = str(payload.get("text") or payload.get("message") or "")
     if not number or not text:
         return jsonify(error="number_and_text_are_required"), 400
+    if operation:
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        previous = store.reserve_send(operation, digest)
+        if previous == "sent":
+            return jsonify(sent=True, duplicate=True)
+        if previous != "new":
+            return jsonify(error=previous), 409
     try:
         result = engine.send_sms(
             number,
@@ -119,7 +138,67 @@ def send_sms():
     except Exception as error:
         logging.exception("SMS send failed")
         return jsonify(error="sms_send_failed", detail=str(error)), 503
+    if operation:
+        store.confirm_send(operation)
     return jsonify(sent=True, references=result)
+
+
+@app.get("/v1/sms/<operation>")
+@auth.login_required
+def send_state(operation):
+    return jsonify(state=store.send_state(operation))
+
+
+@app.post("/v1/calls")
+@auth.login_required
+def calls():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
+        return jsonify(error="invalid_request"), 400
+    try:
+        return jsonify(events=engine.calls(data["enabled"], data.get("after")))
+    except Exception:
+        return jsonify(error="call_events_unavailable"), 503
+
+
+@app.post("/v1/ussd")
+@auth.login_required
+def ussd():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(error="invalid_request"), 400
+    code, session = data.get("code"), data.get("session")
+    pattern = r"[0-9*#]{1,32}" if session else r"[*#][0-9*#]{1,60}#"
+    if not isinstance(code, str) or not re.fullmatch(pattern, code):
+        return jsonify(error="invalid_code"), 400
+    try:
+        return jsonify(engine.ussd(code, session))
+    except ValueError:
+        return jsonify(error="session_busy_or_expired"), 409
+    except TimeoutError:
+        logging.warning("No USSD response within 30 seconds")
+        return jsonify(error="ussd_timeout"), 504
+    except Exception as error:
+        logging.warning("USSD failed (%s)", type(error).__name__)
+        return jsonify(error="ussd_failed"), 503
+
+
+def announce():
+    token = os.getenv("SUPERVISOR_TOKEN")
+    if not token or "sms_gammu_viewer" not in json.loads(Path("/app/config.json").read_text()).get("discovery", []):
+        return
+    body = {"service": "sms_gammu_viewer", "config": {"host": socket.gethostname(), "port": 5000}}
+    req = Request("http://supervisor/discovery", data=json.dumps(body).encode(),
+                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    for delay in (2, 15, 60):
+        time.sleep(delay)
+        try:
+            with urlopen(req, timeout=8):
+                logging.info("Announced gateway to Supervisor")
+                return
+        except OSError as error:
+            logging.warning("Supervisor discovery unavailable: %s", error)
+
 
 
 @app.get("/v1/status")
@@ -154,6 +233,7 @@ atexit.register(engine.stop)
 
 if __name__ == "__main__":
     engine.start()
+    threading.Thread(target=announce, daemon=True).start()
     logging.info("SMS Modem Gateway %s started", VERSION)
     logging.info("Device: %s", options["device_path"])
     logging.info("Durable queue: %s", DATABASE_PATH)

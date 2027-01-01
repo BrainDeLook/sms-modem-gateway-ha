@@ -3,6 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import logging
+from collections import deque
+import re
+import time
+import secrets
 import threading
 from typing import Any
 
@@ -41,6 +45,11 @@ class ModemEngine:
         self.poll_interval = max(5, int(poll_interval))
         self.retention_days = max(1, int(retention_days))
         self._lock = threading.RLock()
+        self._session = None
+        self._expires = 0.0
+        self._calls_until = 0.0
+        self._calls = deque(maxlen=64)
+        self._ring = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_poll: str | None = None
@@ -67,13 +76,87 @@ class ModemEngine:
                 pass
 
     def _poll_loop(self) -> None:
+        due = 0.0
         while not self._stop.is_set():
             try:
-                self.poll_once()
+                if time.monotonic() >= due:
+                    due = time.monotonic() + self.poll_interval
+                    self.poll_once()
+                if self._calls_until:
+                    with self._lock:
+                        if time.monotonic() >= self._calls_until:
+                            self.calls(False, None)
+                        else:
+                            self.machine.ReadDevice(False)
+                            self._check_ring()
             except Exception as error:
                 self.last_error = str(error)
                 logging.exception("Modem poll failed")
-            self._stop.wait(self.poll_interval)
+            self._stop.wait(0.35 if self._calls_until else 1)
+
+    def calls(self, enabled, after):
+        """Short lease. Only the modem owner reads unsolicited indications."""
+        with self._lock:
+            if enabled and not self._calls_until:
+                self.machine.SetIncomingCallback(self._call_event)
+                try:
+                    self.machine.SetIncomingCall(True)
+                except Exception:
+                    self.machine.SetIncomingCallback(None)
+                    raise
+            if not enabled and self._calls_until:
+                self._calls_until = 0
+                self._ring = None
+                self._calls.clear()
+                self.machine.SetIncomingCallback(None)
+                self.machine.SetIncomingCall(False)
+            if enabled:
+                self._calls_until = time.monotonic() + 75
+            rows = list(self._calls)
+            for i, row in enumerate(rows):
+                if row["id"] == after:
+                    return rows[i+1:]
+            return rows
+
+    def _call_event(self, machine, event, data):
+        if event != "Call" or not self._calls_until:
+            return
+        status = data["Status"]
+        now = time.monotonic()
+        number = data.get("Number") or ""
+        if not re.fullmatch(r"\+?\d{1,20}", number):
+            number = ""
+        if status == "IncomingCall":
+            if self._ring and ((number and self._ring["number"] and number != self._ring["number"])
+                               or now - self._ring["last"] > 15):
+                self._emit_call("missed")
+            if not self._ring:
+                self._ring = dict(call=secrets.token_hex(12), number=number, first=now, sent=False)
+            self._ring["last"] = now
+            if number:
+                self._ring["number"] = number
+            self._check_ring()
+        elif self._ring and status in ("CallRemoteEnd", "CallLocalEnd", "CallEnd", "CallEstablished"):
+            self._emit_call("incoming" if status == "CallEstablished" else "missed")
+
+    def _check_ring(self):
+        ring = self._ring
+        if not ring:
+            return
+        now = time.monotonic()
+        if now - ring["last"] >= 75:
+            self._emit_call("missed")
+        elif not ring["sent"] and (ring["number"] or now-ring["first"] >= 2):
+            self._emit_call("ringing")
+
+    def _emit_call(self, reason):
+        ring = self._ring
+        self._calls.append(dict(id=secrets.token_hex(12), call=ring["call"],
+                                number=ring["number"], reason=reason))
+        if reason == "ringing":
+            ring["sent"] = True
+        else:
+            self._ring = None
 
     def poll_once(self) -> dict[str, int]:
         """Persist complete messages before deleting exact modem records."""
@@ -138,6 +221,43 @@ class ModemEngine:
                     message_id[:12], acknowledgement["Mismatched"],
                 )
         return deleted_count
+
+    def ussd(self, code, session=None):
+        with self._lock:
+            if self._session and time.monotonic() >= self._expires:
+                self._session = None
+                self.machine.SetIncomingUSSD(False)
+            if session != self._session:
+                raise ValueError("USSD session expired or busy")
+            replies = []
+
+            def incoming(machine, event, data):
+                if event == "Call":
+                    self._call_event(machine, event, data)
+                if event == "USSD":
+                    replies.append(data)
+
+            self._session = None
+            self.machine.SetIncomingCallback(incoming)
+            try:
+                if not session:
+                    self.machine.SetIncomingUSSD(True)
+                self.machine.DialService(code)
+                deadline = time.monotonic() + 30
+                while not replies:
+                    if time.monotonic() >= deadline or self._stop.wait(0.1):
+                        raise TimeoutError("USSD timeout")
+                    self.machine.ReadDevice(False)
+                reply = replies[0]
+                if reply["Status"] == "ActionNeeded":
+                    self._session = secrets.token_hex(16)
+                    self._expires = time.monotonic() + 60
+                return {"text": reply["Text"], "status": reply["Status"], "session": self._session}
+            finally:
+                self.machine.SetIncomingCallback(self._call_event if self._calls_until else None)
+                # Gammu sends AT+CUSD=2 on disable, which terminates a live menu.
+                if not self._session:
+                    self.machine.SetIncomingUSSD(False)
 
     def send_sms(
         self,

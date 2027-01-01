@@ -6,7 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.modules.setdefault("gammu", types.ModuleType("gammu"))
 
@@ -33,6 +33,55 @@ def physical(location: int, sequence: int, total: int = 3) -> dict:
         },
     }
 
+
+class ModemToolsTests(unittest.TestCase):
+    def test_incoming_call_lease(self):
+        machine = Mock()
+        engine = ModemEngine(machine, Mock())
+        self.assertEqual(engine.calls(True, None), [])
+        callback = machine.SetIncomingCallback.call_args.args[0]
+        callback(machine, "Call", {"Status":"IncomingCall"})
+        for _ in range(3):
+            callback(machine, "Call", {"Status":"IncomingCall", "Number":"+123"})
+        first, = engine.calls(True, None)
+        self.assertEqual(first["reason"], "ringing")
+        callback(machine, "Call", {"Status":"CallRemoteEnd"})
+        end, = engine.calls(True, first["id"])
+        self.assertEqual((end["reason"], end["call"], end["number"]), ("missed",first["call"],"+123"))
+        callback(machine, "Call", {"Status":"IncomingCall","Number":"123"})
+        callback(machine, "Call", {"Status":"CallEstablished"})
+        callback(machine, "Call", {"Status":"CallEnd"})
+        self.assertEqual([r["reason"] for r in engine.calls(True, end["id"])], ["ringing","incoming"])
+        self.assertEqual(engine.calls(False,None), [])
+        machine.SetIncomingCall.assert_called_with(False)
+
+    def test_interactive_ussd(self):
+        machine = Mock()
+        engine = ModemEngine(machine, None)
+        def reply(*args):
+            machine.SetIncomingCallback.call_args.args[0](machine, "USSD", {
+                "Text": "menu", "Status": "ActionNeeded" if args[0] == "*102#" else "NoActionNeeded"})
+        machine.DialService.side_effect = reply
+        session = engine.ussd("*102#")["session"]
+        self.assertTrue(session)
+        machine.SetIncomingUSSD.assert_called_once_with(True)
+        with self.assertRaises(ValueError):
+            engine.ussd("1")
+        self.assertIsNone(engine.ussd("1", session)["session"])
+        machine.SetIncomingCallback.assert_called_with(None)
+        machine.SetIncomingUSSD.assert_called_with(False)
+        with self.assertRaises(ValueError):
+            engine.ussd("1", session)
+
+    def test_operation_survives_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "queue.sqlite"
+            store = MessageStore(path)
+            self.assertEqual(store.reserve_send("id", "hash"), "new")
+            self.assertEqual(MessageStore(path).reserve_send("id", "hash"), "unknown")
+            store.confirm_send("id")
+            self.assertEqual(store.reserve_send("id", "hash"), "sent")
+            self.assertEqual(store.reserve_send("id", "other"), "conflict")
 
 class FakeMachine:
     def __init__(self, records: list[dict], fail_location: int | None = None) -> None:

@@ -22,9 +22,28 @@ class MessageStore:
         connection.execute("PRAGMA synchronous=FULL")
         return connection
 
+    def reserve_send(self, operation, fingerprint):
+        with closing(self._connect()) as db, db:
+            if db.execute("INSERT OR IGNORE INTO outbound(id,fingerprint) VALUES(?,?)",
+                          (operation, fingerprint)).rowcount:
+                return "new"
+            row = db.execute("SELECT * FROM outbound WHERE id=?", (operation,)).fetchone()
+            return row["state"] if row["fingerprint"] == fingerprint else "conflict"
+
+    def send_state(self, operation):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT state FROM outbound WHERE id=?", (operation,)).fetchone()
+            return row[0] if row else "missing"
+
+    def confirm_send(self, operation):
+        with closing(self._connect()) as db, db:
+            db.execute("UPDATE outbound SET state='sent' WHERE id=?", (operation,))
+
     def _initialize(self) -> None:
         with closing(self._connect()) as connection:
             with connection:
+                connection.execute("""CREATE TABLE IF NOT EXISTS outbound(
+                    id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT DEFAULT 'unknown')""")
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS messages (
